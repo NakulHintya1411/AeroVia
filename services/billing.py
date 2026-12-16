@@ -68,6 +68,7 @@ class Gateway(Protocol):
     def fetch_subscription(self, subscription_id: str) -> dict: ...
     def cancel_subscription(self, subscription_id: str, at_cycle_end: bool) -> dict: ...
     def fetch_plan(self, plan_id: str) -> dict: ...
+    def list_invoices(self, subscription_id: str) -> list[dict]: ...
 
 
 class RazorpayGateway:
@@ -91,6 +92,10 @@ class RazorpayGateway:
 
     def fetch_plan(self, plan_id: str) -> dict:
         return self._call(self._client.plan.fetch, plan_id)
+
+    def list_invoices(self, subscription_id: str) -> list[dict]:
+        result = self._call(self._client.invoice.all, {"subscription_id": subscription_id})
+        return list(result.get("items") or [])
 
     @staticmethod
     def _call(fn, *args):
@@ -249,6 +254,14 @@ def _apply_entity(session: Session, entity: dict) -> Optional[Subscription]:
         notes = {}
 
     if sub is None:
+        # Several environments (local, staging, production) can share one Razorpay
+        # account and all number organisations from 1. Only adopt a subscription
+        # this environment created, so e.g. a local test can't land on staging's org 1.
+        env = get_settings().environment
+        if notes.get("env") != env:
+            log.warning("Ignoring Razorpay subscription %s from environment %r (this is %r)",
+                        sub_id, notes.get("env"), env)
+            return None
         try:
             org_id = int(notes.get("org_id"))
         except (TypeError, ValueError):
@@ -267,6 +280,7 @@ def _apply_entity(session: Session, entity: dict) -> Optional[Subscription]:
     elif plan_id and plan_id != sub.provider_plan_id:
         sub.provider_plan_id = plan_id
         sub.plan_key = plan_key_for_plan_id(plan_id) or sub.plan_key
+
 
     status = entity.get("status") or sub.status or "created"
     sub.status = status
@@ -323,7 +337,7 @@ def start_checkout(org_id: int, user_id: Optional[int], plan_key: str,
         if sub.status in ACCESS_STATUSES:
             raise BillingError(
                 f"Your organisation already has an active {get_plan(sub.plan_key).label} subscription. "
-                "Cancel it before choosing a different plan."
+                "To change plans, cancel at the end of the period, then subscribe to the new plan."
             )
 
     # Reuse an unpaid checkout for the same plan instead of creating duplicates.
@@ -340,7 +354,7 @@ def start_checkout(org_id: int, user_id: Optional[int], plan_key: str,
         "total_count": DEFAULT_TOTAL_COUNT,
         "quantity": 1,
         "customer_notify": True,
-        "notes": {"org_id": str(org_id), "plan_key": plan_key},
+        "notes": {"org_id": str(org_id), "plan_key": plan_key, "env": settings.environment},
     })
     with session_scope() as s:
         sub = _apply_entity(s, entity)
@@ -371,6 +385,55 @@ def cancel(org_id: int, gateway: Optional[Gateway] = None) -> datetime | None:
             sub = s.scalar(select(Subscription).where(Subscription.provider_subscription_id == sid))
         sub.cancel_at_period_end = sub.status not in ("cancelled", "completed", "expired")
         return _as_utc(sub.current_period_end)
+
+
+def invoices(org_id: int, gateway: Optional[Gateway] = None, limit_subscriptions: int = 5) -> list[dict]:
+    """Razorpay invoices for the organisation's recent subscriptions, newest first."""
+    with session_scope() as s:
+        sids = list(s.scalars(
+            select(Subscription.provider_subscription_id).where(
+                Subscription.org_id == org_id, Subscription.status != "created"
+            ).order_by(Subscription.id.desc()).limit(limit_subscriptions)
+        ))
+    if not sids:
+        return []
+    gw = gateway or default_gateway()
+    out = []
+    for sid in sids:
+        for inv in gw.list_invoices(sid):
+            out.append({
+                "id": inv.get("id"),
+                "date": _from_unix(inv.get("paid_at") or inv.get("issued_at") or inv.get("created_at")),
+                "period_start": _from_unix(inv.get("billing_start")),
+                "period_end": _from_unix(inv.get("billing_end")),
+                "amount": (inv.get("amount") or 0) / 100,
+                "amount_paid": (inv.get("amount_paid") or 0) / 100,
+                "currency": inv.get("currency", "INR"),
+                "status": inv.get("status"),
+                "url": inv.get("short_url"),
+            })
+    return sorted(out, key=lambda i: i["date"] or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+
+
+def cancel_all_now(org_id: int, gateway: Optional[Gateway] = None) -> int:
+    """Cancel every subscription that could still charge the org, immediately.
+
+    Used before deleting an organisation. Raises BillingError if any cancel fails,
+    so the caller can stop before deleting data while a subscription is still live.
+    """
+    with session_scope() as s:
+        sids = list(s.scalars(select(Subscription.provider_subscription_id).where(
+            Subscription.org_id == org_id,
+            Subscription.status.in_(ACCESS_STATUSES | {"halted", "paused"}),
+        )))
+    if not sids:
+        return 0
+    gw = gateway or default_gateway()
+    for sid in sids:
+        entity = gw.cancel_subscription(sid, at_cycle_end=False)
+        with session_scope() as s:
+            _apply_entity(s, entity)
+    return len(sids)
 
 
 # ── Webhooks ──────────────────────────────────────────────────────────────────

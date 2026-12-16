@@ -30,6 +30,8 @@ def db(tmp_path, monkeypatch):
     monkeypatch.delenv("CLAUDE_EFFORT", raising=False)
     # New orgs start on Free in tests unless a test opts into a trial.
     monkeypatch.setenv("AEROVIA_TRIAL_DAYS", "0")
+    monkeypatch.setenv("AEROVIA_ENV", "development")
+    monkeypatch.delenv("AEROVIA_PUBLIC_URL", raising=False)
     # Never use real Razorpay credentials from .env; billing tests set fakes.
     for var in ("RAZORPAY_KEY_ID", "RAZORPAY_KEY_SECRET", "RAZORPAY_WEBHOOK_SECRET",
                 "RAZORPAY_PLAN_PRO", "RAZORPAY_PLAN_TEAM"):

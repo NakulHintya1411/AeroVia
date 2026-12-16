@@ -63,14 +63,83 @@ if st.button("Sign Out of AeroVia", key="settings_logout"):
     logout()
 
 # ── Members ───────────────────────────────────────────────────────────────────
+from services import invitations
+from services.accounts import AccountError
+
+is_admin = user.role in ("owner", "admin")
+
+
+def _base_url() -> str:
+    configured = get_settings().public_url
+    if configured:
+        return configured
+    try:
+        h = st.context.headers
+        host = h.get("X-Forwarded-Host") or h.get("Host") or "localhost:8501"
+        proto = h.get("X-Forwarded-Proto") or ("http" if host.startswith(("localhost", "127.")) else "https")
+        return f"{proto}://{host}"
+    except Exception:
+        return "http://localhost:8501"
+
+
 section("Members")
 members = accounts.list_members(user.org_id)
-st.dataframe(
-    [{"Name": m["name"], "Email": m["email"], "Role": m["role"].title(),
-      "Joined": m["joined"].strftime("%d %b %Y") if m["joined"] else ""} for m in members],
-    use_container_width=True, hide_index=True,
-)
-st.caption("Inviting teammates is coming soon.")
+for m in members:
+    mc1, mc2, mc3, mc4 = st.columns([3, 4, 2, 1.4])
+    mc1.markdown(f"**{esc(m['name'])}**" + (" (you)" if m["user_id"] == user.user_id else ""))
+    mc2.markdown(f"<span style='color:var(--text-3)'>{esc(m['email'])}</span>", unsafe_allow_html=True)
+    mc3.markdown(m["role"].title())
+    removable = m["user_id"] != user.user_id and (
+        (user.role == "owner" and m["role"] != "owner") or (user.role == "admin" and m["role"] == "member"))
+    if removable and mc4.button("Remove", key=f"rm_{m['user_id']}"):
+        st.session_state["confirm_remove"] = m["user_id"]
+    if st.session_state.get("confirm_remove") == m["user_id"]:
+        st.warning(f"Remove {m['name']} from {user.org_name}? They'll lose access immediately.")
+        cr1, cr2, _ = st.columns([1.2, 1, 5])
+        if cr1.button("Yes, remove", key=f"rm_yes_{m['user_id']}"):
+            try:
+                accounts.remove_member(user.org_id, user.user_id, user.role, m["user_id"])
+                st.session_state.pop("confirm_remove", None)
+                st.rerun()
+            except AccountError as e:
+                st.error(str(e))
+        if cr2.button("Cancel", key=f"rm_no_{m['user_id']}"):
+            st.session_state.pop("confirm_remove", None)
+            st.rerun()
+
+if is_admin:
+    st.markdown("<br>", unsafe_allow_html=True)
+    with st.expander("Invite a teammate", expanded=False):
+        with st.form("invite_form", clear_on_submit=True):
+            ic1, ic2 = st.columns([3, 1.4])
+            inv_email = ic1.text_input("Email (optional)", placeholder="Leave empty for a link anyone can use once")
+            role_options = ["member", "admin"] if user.role == "owner" else ["member"]
+            inv_role = ic2.selectbox("Role", role_options, format_func=str.title)
+            make = st.form_submit_button("Create invite link")
+        if make:
+            try:
+                token = invitations.create(user.org_id, user.user_id, user.role, inv_role, inv_email)
+                st.session_state["new_invite_link"] = f"{_base_url()}/?invite={token}"
+            except AccountError as e:
+                st.error(str(e))
+        link = st.session_state.get("new_invite_link")
+        if link:
+            st.success(f"Invite created. Send this link to your teammate. It works once and expires in "
+                       f"{invitations.INVITE_DAYS} days, and it won't be shown again.")
+            st.code(link, language=None)
+
+    pending = invitations.list_pending(user.org_id)
+    if pending:
+        st.caption("Pending invites")
+        for inv in pending:
+            pc1, pc2, pc3 = st.columns([5, 3, 1.4])
+            pc1.markdown(esc(inv["email"] or "Anyone with the link"))
+            pc2.markdown(f"{inv['role'].title()} · expires {inv['expires_at'].strftime('%d %b')}")
+            if pc3.button("Revoke", key=f"rv_{inv['id']}"):
+                invitations.revoke(user.org_id, inv["id"], user.role)
+                st.rerun()
+else:
+    st.caption("Ask your organisation's owner or an admin to invite teammates.")
 
 # ── AI Analyst usage ──────────────────────────────────────────────────────────
 section("AI Analyst")
@@ -96,66 +165,53 @@ with u2:
 
 # ── Default Cost Assumptions ──────────────────────────────────────────────────
 section("Default Cost Assumptions")
-st.markdown('<div class="info-panel">These values are used as defaults in the Route Builder and Route Comparison. You can override them on any individual route without changing these defaults.</div>',
+from services import org_settings
+
+st.markdown('<div class="info-panel">Your organisation\'s starting values in Route Builder and Route Comparison, '
+            'shared by everyone in the organisation. Any route can still override them.</div>',
             unsafe_allow_html=True)
 st.markdown("<br>", unsafe_allow_html=True)
 
-from config.constants import DEFAULT_COST_ASSUMPTIONS
-
-if "custom_defaults" not in st.session_state:
-    st.session_state["custom_defaults"] = dict(DEFAULT_COST_ASSUMPTIONS)
-
-d = st.session_state["custom_defaults"]
-
-c1, c2, c3 = st.columns(3)
-with c1:
-    d["atf_price_inr_per_litre"] = st.number_input(
-        "ATF Price (₹/litre)", value=float(d["atf_price_inr_per_litre"]),
-        step=1.0, format="%.1f",
-        help="Indian Aviation Turbine Fuel — IOCL benchmark price"
-    )
-    d["crew_cost_pct_of_revenue"] = st.number_input(
-        "Crew Cost (% of revenue)", value=float(d["crew_cost_pct_of_revenue"]) * 100,
-        step=0.5, format="%.1f",
-        help="Pilot + cabin crew total compensation as % of revenue"
-    ) / 100
-with c2:
-    d["maintenance_cost_per_flight_hour"] = st.number_input(
-        "Maintenance (₹/flight hr)", value=float(d["maintenance_cost_per_flight_hour"]),
-        step=500.0,
-        help="Line + heavy maintenance amortised per block hour"
-    )
-    d["airport_charges_per_sector"] = st.number_input(
-        "Airport Charges (₹/sector)", value=float(d["airport_charges_per_sector"]),
-        step=500.0,
-        help="Landing fees + parking + terminal charges per flight"
-    )
-with c3:
-    d["overhead_pct_of_revenue"] = st.number_input(
-        "Overhead (% of revenue)", value=float(d["overhead_pct_of_revenue"]) * 100,
-        step=0.5, format="%.1f",
-        help="Admin, sales, distribution, and corporate overhead"
-    ) / 100
-    d["avg_yield_inr_per_km"] = st.number_input(
-        "Default Yield (₹/RPK)", value=float(d["avg_yield_inr_per_km"]),
-        step=0.1, format="%.2f",
-        help="Revenue per revenue passenger kilometre — overridden by route-specific benchmarks"
-    )
-    d["usd_inr_rate"] = st.number_input(
-        "USD/INR Rate", value=float(d["usd_inr_rate"]),
-        step=0.5, format="%.1f",
-        help="Used for ownership cost conversions"
-    )
-
-col_save2, col_reset = st.columns(2)
-with col_save2:
-    if st.button("Save as My Defaults", use_container_width=True):
-        st.session_state["custom_defaults"] = d
-        st.success("Defaults saved for this session")
-with col_reset:
-    if st.button("Reset to Industry Benchmarks", use_container_width=True):
-        st.session_state["custom_defaults"] = dict(DEFAULT_COST_ASSUMPTIONS)
+d = org_settings.cost_defaults(user.org_id)
+custom = org_settings.custom_cost_defaults(user.org_id)
+with st.form("cost_defaults_form"):
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        atf = st.number_input("ATF Price (₹/litre)", value=float(d["atf_price_inr_per_litre"]), step=1.0,
+                              format="%.2f", disabled=not is_admin,
+                              help="Leave at the benchmark to use the live IOCL price in Route Builder")
+        crew = st.number_input("Crew Cost (% of revenue)", value=float(d["crew_cost_pct_of_revenue"]) * 100,
+                               step=0.5, format="%.1f", disabled=not is_admin)
+    with c2:
+        maint = st.number_input("Maintenance (₹/flight hr)", value=float(d["maintenance_cost_per_flight_hour"]),
+                                step=500.0, disabled=not is_admin)
+        airport = st.number_input("Airport Charges (₹/sector)", value=float(d["airport_charges_per_sector"]),
+                                  step=500.0, disabled=not is_admin)
+    with c3:
+        overhead = st.number_input("Overhead (% of revenue)", value=float(d["overhead_pct_of_revenue"]) * 100,
+                                   step=0.5, format="%.1f", disabled=not is_admin)
+        yld = st.number_input("Default Yield (₹/RPK)", value=float(d["avg_yield_inr_per_km"]), step=0.1,
+                              format="%.2f", disabled=not is_admin)
+        fx = st.number_input("USD/INR Rate", value=float(d["usd_inr_rate"]), step=0.5, format="%.2f",
+                             disabled=not is_admin)
+    save_defaults = st.form_submit_button("Save organisation defaults", disabled=not is_admin)
+if save_defaults:
+    try:
+        org_settings.save_cost_defaults(user.org_id, user.role, {
+            "atf_price_inr_per_litre": atf, "crew_cost_pct_of_revenue": crew / 100,
+            "maintenance_cost_per_flight_hour": maint, "airport_charges_per_sector": airport,
+            "overhead_pct_of_revenue": overhead / 100, "avg_yield_inr_per_km": yld, "usd_inr_rate": fx,
+        })
+        st.success("Saved. Route Builder and Route Comparison now start from these values.")
+    except AccountError as e:
+        st.error(str(e))
+if custom:
+    st.caption(f"{len(custom)} value(s) differ from the industry benchmarks.")
+    if is_admin and st.button("Reset to industry benchmarks"):
+        org_settings.reset_cost_defaults(user.org_id, user.role)
         st.rerun()
+if not is_admin:
+    st.caption("Only owners and admins can change these.")
 
 # ── Data & Scenarios ──────────────────────────────────────────────────────────
 section("Data & Scenarios")
@@ -198,6 +254,46 @@ if saved:
             clear_scenarios()
             st.rerun()
 
+# ── Your data ─────────────────────────────────────────────────────────────────
+from services import account_data
+
+section("Your Data")
+if is_admin:
+    if st.button("Prepare data export"):
+        try:
+            st.session_state["export_bytes"] = account_data.export_json(user.org_id, user.role)
+        except AccountError as e:
+            st.error(str(e))
+    if st.session_state.get("export_bytes"):
+        st.download_button("↓ Download organisation data (JSON)", st.session_state["export_bytes"],
+                           file_name="aerovia_export.json", mime="application/json")
+        st.caption("Includes members, saved scenarios, settings, subscriptions and usage totals. "
+                   "Passwords and access tokens are never exported.")
+
+with st.expander("Danger zone", expanded=False):
+    if user.role == "owner":
+        st.markdown(f"**Delete {esc(user.org_name)}.** This permanently deletes the organisation, all saved "
+                    "scenarios and settings, and the accounts of members who don't belong to another "
+                    "organisation. Any paid subscription is cancelled immediately at Razorpay first. "
+                    "This can't be undone.")
+        confirm = st.text_input("Type the organisation's name to confirm", key="delete_confirm")
+        if st.button("Delete organisation permanently", disabled=confirm.strip() != user.org_name):
+            try:
+                account_data.delete_org(user.org_id, user.role, confirm)
+                logout()
+            except AccountError as e:
+                st.error(str(e))
+    else:
+        st.markdown(f"**Leave {esc(user.org_name)}.** You'll lose access straight away. If you don't belong "
+                    "to another organisation, your AeroVia account is deleted too.")
+        sure = st.checkbox("I understand", key="leave_confirm")
+        if st.button("Leave organisation", disabled=not sure):
+            try:
+                accounts.leave_org(user.org_id, user.user_id, user.role)
+                logout()
+            except AccountError as e:
+                st.error(str(e))
+
 # ── About ─────────────────────────────────────────────────────────────────────
 section("About AeroVia")
 st.markdown("""
@@ -209,7 +305,7 @@ st.markdown("""
     Data: DGCA traffic statistics · IOCL ATF pricing · 2026 airline destination networks
     <br><br>
     <strong>Pages:</strong> Portfolio Overview · Route Builder · Scenario Lab ·
-    ML Forecasts · AI Analyst · Route Comparison · P&L Dashboard · Settings
+    ML Forecasts · AI Analyst · Route Comparison · P&L Dashboard · Settings · Billing
     <br><br>
     <a href="https://github.com/NakulHintya1411/AeroVia" target="_blank"
        style="color:var(--accent);font-weight:600;text-decoration:none">

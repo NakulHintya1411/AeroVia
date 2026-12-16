@@ -1,13 +1,21 @@
-"""AeroVia authentication: sign-in / sign-up screens and the per-page auth gate."""
+"""AeroVia authentication: sign-in / sign-up / invite screens and the per-page auth gate.
+
+Sessions survive browser refreshes: on sign-in we create a server-side session
+(services.sessions) and store its token in a cookie. A fresh Streamlit session
+reads the cookie (st.context.cookies) and restores the user if the token is
+still valid. Signing out revokes the token on the server and clears the cookie.
+"""
 from __future__ import annotations
 
+import json
 from dataclasses import asdict
 from typing import Optional
 
 import streamlit as st
+import streamlit.components.v1 as components
 
 from db import init_db
-from services import accounts
+from services import accounts, invitations, sessions
 from services.accounts import AccountError, SessionUser
 
 _SESSION_KEY = "auth_user"
@@ -31,6 +39,40 @@ def _store(user: SessionUser) -> None:
 def current_user() -> Optional[SessionUser]:
     data = st.session_state.get(_SESSION_KEY)
     return SessionUser(**data) if data else None
+
+
+def _sign_in(user: SessionUser) -> None:
+    """Start a remembered session for this browser."""
+    token = sessions.create(user.user_id, user.org_id)
+    st.session_state["session_token"] = token
+    st.session_state["pending_cookie"] = token
+    _store(user)
+
+
+def _emit_cookie(token: Optional[str]) -> None:
+    """Set (token) or clear (None) the session cookie in the browser.
+
+    Runs in a component iframe that shares the app's origin, so it can write the
+    app's cookie. Secure is added on HTTPS.
+    """
+    name = sessions.COOKIE_NAME
+    if token:
+        value = f"{name}={token}; Max-Age={sessions.SESSION_DAYS * 86400}; Path=/; SameSite=Lax"
+    else:
+        value = f"{name}=; Max-Age=0; Path=/; SameSite=Lax"
+    components.html(
+        "<script>(function(){var d=window.parent.document;"
+        "var s=window.parent.location.protocol==='https:'?'; Secure':'';"
+        f"d.cookie={json.dumps(value)}+s;}})();</script>",
+        height=0,
+    )
+
+
+def _cookie_token() -> Optional[str]:
+    try:
+        return st.context.cookies.get(sessions.COOKIE_NAME)
+    except Exception:
+        return None
 
 
 def _login_css() -> None:
@@ -91,7 +133,34 @@ def _sign_in_form() -> None:
         submitted = st.form_submit_button("Sign in →", use_container_width=True)
     if submitted:
         try:
-            _store(accounts.authenticate(email, password))
+            _sign_in(accounts.authenticate(email, password))
+            st.rerun()
+        except AccountError as e:
+            st.error(str(e))
+
+
+def _join_form(token: str, invite: dict) -> None:
+    org = _esc(invite["org_name"])
+    with st.form("join", clear_on_submit=False):
+        st.markdown(f"<div style='font-size:18px;font-weight:700;color:#0f1724;margin-bottom:2px'>"
+                    f"Join {org}</div><div style='font-size:13px;color:#7a8ba8;margin-bottom:12px'>"
+                    f"You've been invited as {_esc(invite['role'])}. Create your account to continue.</div>",
+                    unsafe_allow_html=True)
+        name = st.text_input("Your name", key="join_name")
+        email = st.text_input("Work email", value=invite.get("email") or "", key="join_email",
+                              disabled=bool(invite.get("email")))
+        password = st.text_input("Password", type="password",
+                                 help=f"At least {accounts.MIN_PASSWORD_LENGTH} characters", key="join_pass")
+        confirm = st.text_input("Confirm password", type="password", key="join_pass2")
+        submitted = st.form_submit_button("Join →", use_container_width=True)
+    if submitted:
+        if password != confirm:
+            st.error("Passwords don't match.")
+            return
+        try:
+            user = invitations.accept(token, invite.get("email") or email, name, password)
+            _sign_in(user)
+            st.query_params.clear()
             st.rerun()
         except AccountError as e:
             st.error(str(e))
@@ -118,7 +187,8 @@ def _sign_up_form() -> None:
             st.error("Passwords don't match.")
             return
         try:
-            _store(accounts.register(email, name, password, org))
+            _sign_in(accounts.register(email, name, password, org))
+            st.session_state["just_registered"] = True
             st.rerun()
         except AccountError as e:
             st.error(str(e))
@@ -138,7 +208,15 @@ def login_page() -> None:
             <div style="font-size:13px;color:#7a8ba8">Route Profitability Simulator</div>
         </div>""", unsafe_allow_html=True)
 
-        if accounts.user_count() == 0:
+        invite_token = st.query_params.get("invite")
+        invite = invitations.lookup(invite_token) if invite_token else None
+        if invite_token and invite is None:
+            st.error("This invite link is invalid, expired or already used. Ask for a new one.")
+
+        if invite is not None:
+            _join_form(invite_token, invite)
+            st.caption("Already have an account? Remove “?invite=…” from the address to sign in.")
+        elif accounts.user_count() == 0:
             _sign_up_form()
         elif accounts.signup_open():
             tab_in, tab_up = st.tabs(["Sign in", "Create account"])
@@ -159,25 +237,50 @@ def login_page() -> None:
 def require_auth() -> SessionUser:
     """Stop the page unless someone is signed in; returns the current user."""
     _ensure_database()
+    if st.session_state.pop("clear_cookie", False):
+        _emit_cookie(None)
+
     user = current_user()
     if user is not None:
         fresh = accounts.refresh(user.user_id, user.org_id)
         if fresh is not None:
             if fresh != user:
                 _store(fresh)
+            # Write the cookie on every page of the session that signed in: a page can
+            # navigate away (st.switch_page) before the browser runs the snippet.
+            pending = st.session_state.get("pending_cookie")
+            if pending:
+                _emit_cookie(pending)
             return fresh
-        _clear_session()
+        _end_session()  # access was removed
+
+    # New browser session (e.g. after a refresh): restore from the cookie.
+    token = _cookie_token()
+    restored = sessions.resolve(token)
+    if restored is not None:
+        st.session_state["session_token"] = token
+        _store(restored)
+        return restored
+
     login_page()
     st.stop()
 
 
 def _clear_session() -> None:
-    for key in [_SESSION_KEY, "authenticated", "username", "user_name", "ai_msgs"]:
+    for key in [_SESSION_KEY, "authenticated", "username", "user_name", "ai_msgs",
+                "session_token", "pending_cookie", "checkout"]:
         st.session_state.pop(key, None)
 
 
-def logout() -> None:
+def _end_session() -> None:
+    """Revoke this browser's server-side session and clear its cookie."""
+    sessions.revoke(st.session_state.get("session_token") or _cookie_token())
     _clear_session()
+    st.session_state["clear_cookie"] = True
+
+
+def logout() -> None:
+    _end_session()
     st.rerun()
 
 
