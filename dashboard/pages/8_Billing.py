@@ -159,6 +159,11 @@ for col, key in zip(cols, ["free", "pro", "team"]):
                 st.link_button("Continue to secure payment →", chk[1], use_container_width=True)
                 st.caption("Opens Razorpay in a new tab. Come back here after paying.")
 
+if has_paid_access and can_manage and summary.billing_configured:
+    st.caption(f"Want a different plan? Cancel {get_plan(sub.plan_key).label} below. You keep it until "
+               f"{_date(sub.current_period_end)}, then you can subscribe to the new plan. Razorpay doesn't "
+               "allow changing the plan on an existing subscription paid by Indian card, UPI or e-mandate.")
+
 if not can_manage:
     st.caption("Only your organisation's owner or admins can change billing.")
 
@@ -180,5 +185,27 @@ if summary.billing_configured and sub is not None:
                     st.rerun()
                 except billing.BillingError as e:
                     st.error(str(e))
+
+# ── Invoices ──────────────────────────────────────────────────────────────────
+if summary.billing_configured and sub is not None and can_manage:
+    section("Invoices")
+    try:
+        invs = billing.invoices(user.org_id)
+    except billing.BillingError as e:
+        invs = None
+        st.warning(f"Couldn't load invoices from Razorpay: {e}")
+    if invs == []:
+        st.caption("No invoices yet. Razorpay creates one for each payment.")
+    elif invs:
+        for inv in invs:
+            ic1, ic2, ic3, ic4 = st.columns([2, 3, 2, 1.5])
+            ic1.markdown(_date(inv["date"]))
+            period = (f"{_date(inv['period_start'])} – {_date(inv['period_end'])}"
+                      if inv["period_start"] else "—")
+            ic2.markdown(f"<span style='color:var(--text-3)'>{period}</span>", unsafe_allow_html=True)
+            symbol = "₹" if inv["currency"] == "INR" else f"{inv['currency']} "
+            ic3.markdown(f"{symbol}{inv['amount']:,.2f} · {esc(str(inv['status'] or '').title())}")
+            if inv["url"]:
+                ic4.link_button("View", inv["url"], use_container_width=True)
 
 st.caption("Payments are processed by Razorpay. AeroVia never sees or stores your card or UPI details.")

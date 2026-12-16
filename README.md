@@ -69,7 +69,8 @@ All settings are environment variables (or `.env` locally). See `.env.example`.
 | `CLAUDE_MODEL` | Model for the AI Analyst | `claude-opus-5-5` |
 | `CLAUDE_EFFORT` | Effort level: `low` / `medium` / `high` | `medium` |
 | `AEROVIA_ALLOW_SIGNUP` | Let anyone create an account. The first account is always allowed | `true` |
-| `AEROVIA_ENV` | `development` / `staging` / `production` | `development` |
+| `AEROVIA_ENV` | `development` / `staging` / `production`. Also tags Razorpay subscriptions with their environment | `development` |
+| `AEROVIA_PUBLIC_URL` | Public address used in invite links. Optional; otherwise taken from the request | empty |
 | `AEROVIA_TRIAL_DAYS` | Days of free Pro trial for new organisations (0 = none) | `14` |
 | `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` | Razorpay API keys (test mode outside production). Empty = billing off | empty |
 | `RAZORPAY_PLAN_PRO`, `RAZORPAY_PLAN_TEAM` | Razorpay plan IDs for the paid plans | empty |
@@ -79,7 +80,18 @@ All settings are environment variables (or `.env` locally). See `.env.example`.
 ## Accounts, organisations and plans
 
 - Users sign up with email and password (bcrypt-hashed). Five wrong passwords lock the account for 15 minutes.
-- Each sign-up creates an **organisation**; the user is its owner. Saved scenarios and AI usage belong to the organisation.
+- Sign-ins are remembered for 30 days across refreshes and restarts: the browser keeps a random token in a cookie
+  and the database keeps only its hash. Signing out revokes it on the server; removed members lose access at once.
+- Each sign-up creates an **organisation**; the user is its owner. Saved scenarios, cost defaults and AI usage
+  belong to the organisation.
+- **Team:** owners invite admins or members, admins invite members, via single-use links that expire after 7 days
+  (optionally locked to one email). Invites work even when public sign-up is closed. Owners and admins can remove
+  people; members can leave.
+- **Organisation defaults:** owners and admins set cost assumptions once in Settings; Route Builder and Route
+  Comparison start from them.
+- **Your data:** owners and admins can export everything as JSON (no passwords or tokens). The owner can delete the
+  organisation; any live subscription is cancelled at Razorpay first, and nothing is deleted if that fails.
+- **Getting started:** new organisations see a four-step checklist on Portfolio Overview until it's done or dismissed.
 - Plans live in `config/plans.py` (Free / Pro / Team). They set the scenario limit and monthly AI Analyst messages.
 - New organisations get a free Pro trial (`AEROVIA_TRIAL_DAYS`, default 14 days, no card needed), then drop to Free unless they subscribe.
 
@@ -88,7 +100,13 @@ All settings are environment variables (or `.env` locally). See `.env.example`.
 Owners and admins subscribe on the **Billing** page. AeroVia creates a Razorpay subscription and sends them to
 Razorpay's hosted payment page; card/UPI details never touch AeroVia. An organisation's plan is the best of its
 base plan, an active trial, and any subscription in `authenticated`, `active` or `pending` (renewal retrying).
-Cancelling takes effect at the end of the paid period.
+Cancelling takes effect at the end of the paid period. Razorpay doesn't allow changing the plan of an existing
+subscription paid by Indian card, UPI or e-mandate, so changing plan means cancelling at period end and subscribing
+again. The Billing page also lists the organisation's Razorpay invoices.
+
+Several environments can share one Razorpay account. Each subscription is tagged with `AEROVIA_ENV`, and an
+environment only adopts subscriptions carrying its own tag, so a local test can never attach itself to a staging or
+production organisation.
 
 Subscription state always comes from Razorpay's API: the Billing page refreshes it on load, and webhooks (sent to the
 separate API service, because Streamlit can't receive them) trigger the same refresh. Webhooks are verified with

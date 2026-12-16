@@ -12,7 +12,11 @@ from dashboard.utils.auth import require_auth, show_user_menu
 from dashboard.utils.atf_feed import fetch_atf_price
 from dashboard.utils.exporter import export_excel, export_pdf
 inject_css()
-require_auth()
+_user = require_auth()
+
+from services import org_settings
+_org_defaults = org_settings.cost_defaults(_user.org_id)
+_org_custom = org_settings.custom_cost_defaults(_user.org_id)
 
 import plotly.graph_objects as go
 from config.constants import (INDIAN_AIRPORTS, INTERNATIONAL_AIRPORTS, AIRLINES,
@@ -129,26 +133,32 @@ st.markdown(f"""
 
 # ── Step 3: Cost assumptions ───────────────────────────────────────────────────
 section("Step 3 — Cost Assumptions")
-atf_live, atf_source = fetch_atf_price()
-st.caption(f"⛽ Live ATF: ₹{atf_live:.1f}/L — {atf_source}")
+if "atf_price_inr_per_litre" in _org_custom:
+    atf_default = float(_org_custom["atf_price_inr_per_litre"])
+    st.caption(f"⛽ ATF: ₹{atf_default:.1f}/L — your organisation's default (Settings)")
+else:
+    atf_default, atf_source = fetch_atf_price()
+    st.caption(f"⛽ Live ATF: ₹{atf_default:.1f}/L — {atf_source}")
 
-with st.expander("Customize cost inputs  —  defaults are 2024 Indian aviation benchmarks", expanded=False):
+_defaults_label = ("your organisation's defaults from Settings" if _org_custom
+                   else "Indian aviation industry benchmarks")
+with st.expander(f"Customize cost inputs  —  starting values are {_defaults_label}", expanded=False):
     e1, e2, e3 = st.columns(3)
     with e1:
-        atf = st.number_input("ATF Price (₹/litre)", value=atf_live, step=1.0, format="%.1f")
+        atf = st.number_input("ATF Price (₹/litre)", value=float(atf_default), step=1.0, format="%.1f")
         crew_pct = st.number_input("Crew Cost (% of revenue)",
-                                    value=DEFAULT_COST_ASSUMPTIONS["crew_cost_pct_of_revenue"] * 100,
+                                    value=float(_org_defaults["crew_cost_pct_of_revenue"]) * 100,
                                     step=0.5, format="%.1f") / 100
     with e2:
         maint = st.number_input("Maintenance (₹/flight hr)",
-                                 value=float(DEFAULT_COST_ASSUMPTIONS["maintenance_cost_per_flight_hour"]),
+                                 value=float(_org_defaults["maintenance_cost_per_flight_hour"]),
                                  step=500.0)
         airport_ch = st.number_input("Airport Charges (₹/sector)",
-                                      value=float(DEFAULT_COST_ASSUMPTIONS["airport_charges_per_sector"]),
+                                      value=float(_org_defaults["airport_charges_per_sector"]),
                                       step=500.0)
     with e3:
         overhead_pct = st.number_input("Overhead (% of revenue)",
-                                        value=DEFAULT_COST_ASSUMPTIONS["overhead_pct_of_revenue"] * 100,
+                                        value=float(_org_defaults["overhead_pct_of_revenue"]) * 100,
                                         step=0.5, format="%.1f") / 100
         yield_inr = st.number_input("Yield (₹/RPK)",
                                      value=float(suggested_yield),

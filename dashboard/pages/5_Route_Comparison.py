@@ -10,7 +10,10 @@ from dashboard._shared.ui import inject_css, sidebar_logo, page_header, section,
 from dashboard._shared.styles import COLORS
 from dashboard.utils.auth import require_auth, show_user_menu
 inject_css()
-require_auth()
+_user = require_auth()
+
+from services import org_settings
+_org_defaults = org_settings.cost_defaults(_user.org_id)
 
 import plotly.graph_objects as go
 import pandas as pd
@@ -118,10 +121,10 @@ for cfg in valid_configs:
         origin=cfg["origin"], destination=cfg["destination"],
         airline_code=cfg["airline"], aircraft_type=cfg["aircraft"],
         daily_frequency=cfg["freq"], load_factor=cfg["lf"],
-        atf_price_inr_per_litre=DEFAULT_COST_ASSUMPTIONS["atf_price_inr_per_litre"],
-        yield_inr_per_km=DEFAULT_COST_ASSUMPTIONS["avg_yield_inr_per_km"],
+        atf_price_inr_per_litre=_org_defaults["atf_price_inr_per_litre"],
+        yield_inr_per_km=_org_defaults["avg_yield_inr_per_km"],
     )
-    econ = compute_route_economics(inp)
+    econ = compute_route_economics(inp, defaults=_org_defaults)
     results.append({"config": cfg, "econ": econ})
 
 # ── KPI comparison cards ──────────────────────────────────────────────────────

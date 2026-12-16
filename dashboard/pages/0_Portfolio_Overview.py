@@ -10,7 +10,7 @@ from dashboard._shared.ui import inject_css, sidebar_logo, page_header, section,
 from dashboard._shared.styles import COLORS
 from dashboard.utils.auth import require_auth, show_user_menu
 inject_css()
-require_auth()
+_user = require_auth()
 
 import plotly.graph_objects as go
 import pandas as pd, numpy as np, io, os
@@ -29,6 +29,28 @@ page_header(
     "Select an airline and load traffic data to visualise your route network."
 )
 C = COLORS
+
+# ── Getting started (until dismissed) ─────────────────────────────────────────
+from services import onboarding
+
+if onboarding.should_show(_user.org_id):
+    _steps = onboarding.steps(_user.org_id, st.session_state.get("sample_viewed", False))
+    _done = sum(s.done for s in _steps)
+    if _done < len(_steps):
+        with st.container(border=True):
+            gh1, gh2 = st.columns([5, 1])
+            gh1.markdown(f"**Getting started** · {_done} of {len(_steps)} done")
+            if gh2.button("Dismiss", key="onb_dismiss", help="Hide this checklist for your organisation"):
+                onboarding.dismiss(_user.org_id)
+                st.rerun()
+            st.progress(_done / len(_steps))
+            for _s in _steps:
+                sc1, sc2 = st.columns([5, 1.3])
+                sc1.markdown(f"{'✅' if _s.done else '⬜'} **{_s.title}**  \n"
+                             f"<span style='font-size:12px;color:var(--text-3)'>{_s.hint}</span>",
+                             unsafe_allow_html=True)
+                if not _s.done and _s.page != "pages/0_Portfolio_Overview.py":
+                    sc2.page_link(_s.page, label="Open →")
 
 # ── Airline selector ──────────────────────────────────────────────────────────
 section("Select Airline")
@@ -95,6 +117,7 @@ if data_mode == "Load Sample Data":
         if airline in df["airline_code"].values:
             df = df[df["airline_code"] == airline].copy()
         st.caption(f"Showing {len(df):,} records for {al_info['name']} · FY2024")
+        st.session_state["sample_viewed"] = True
 
         # Also offer download of sample file
         with open(sample_path, "rb") as f:

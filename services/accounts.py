@@ -181,9 +181,46 @@ def refresh(user_id: int, org_id: int) -> Optional[SessionUser]:
 def list_members(org_id: int) -> list[dict]:
     with session_scope() as s:
         rows = s.execute(
-            select(User.name, User.email, Membership.role, Membership.created_at)
+            select(User.id, User.name, User.email, Membership.role, Membership.created_at)
             .join(Membership, Membership.user_id == User.id)
             .where(Membership.org_id == org_id)
             .order_by(Membership.id)
         ).all()
-        return [{"name": n, "email": e, "role": r, "joined": j} for n, e, r, j in rows]
+        return [{"user_id": i, "name": n, "email": e, "role": r, "joined": j} for i, n, e, r, j in rows]
+
+
+def _drop_membership(s, user_id: int, org_id: int) -> None:
+    """Remove a membership; delete the user too if they belong nowhere else."""
+    from sqlalchemy import delete, func
+
+    from db.models import UserSession
+
+    s.execute(delete(Membership).where(Membership.user_id == user_id, Membership.org_id == org_id))
+    s.execute(delete(UserSession).where(UserSession.user_id == user_id, UserSession.org_id == org_id))
+    remaining = s.scalar(select(func.count(Membership.id)).where(Membership.user_id == user_id)) or 0
+    if remaining == 0:
+        s.execute(delete(User).where(User.id == user_id))
+
+
+def remove_member(org_id: int, actor_user_id: int, actor_role: str, target_user_id: int) -> None:
+    """Owners can remove anyone but themselves; admins can remove members only."""
+    if target_user_id == actor_user_id:
+        raise AccountError("You can't remove yourself here. Use “Leave organisation” instead.")
+    with session_scope() as s:
+        target = s.scalar(select(Membership).where(Membership.org_id == org_id,
+                                                   Membership.user_id == target_user_id))
+        if target is None:
+            raise AccountError("That person isn't in your organisation.")
+        allowed = (actor_role == "owner" and target.role != "owner") or \
+                  (actor_role == "admin" and target.role == "member")
+        if not allowed:
+            raise AccountError("You don't have permission to remove that person.")
+        _drop_membership(s, target_user_id, org_id)
+
+
+def leave_org(org_id: int, user_id: int, role: str) -> None:
+    """A member or admin leaves. Owners must delete the organisation instead."""
+    if role == "owner":
+        raise AccountError("Owners can't leave their organisation. Delete it instead.")
+    with session_scope() as s:
+        _drop_membership(s, user_id, org_id)

@@ -41,13 +41,27 @@ class FakeGateway:
         return dict(self.subs[sid])
 
     def cancel_subscription(self, sid, at_cycle_end):
+        if self.fail_cancel:
+            raise billing.BillingError("Couldn't reach the payment provider. Please try again.")
         self.cancelled.append((sid, at_cycle_end))
+        if not at_cycle_end:
+            self.subs[sid]["status"] = "cancelled"
         return dict(self.subs[sid])
 
     def fetch_plan(self, plan_id):
         amount = 499900 if plan_id == PLAN_PRO else 1499900
         return {"id": plan_id, "period": "monthly", "interval": 1,
                 "item": {"amount": amount, "currency": "INR"}}
+
+    def list_invoices(self, sid):
+        return list(self.invoices_by_sub.get(sid, []))
+
+    fail_cancel = False
+
+    @property
+    def invoices_by_sub(self):
+        self.__dict__.setdefault("_invoices", {})
+        return self.__dict__["_invoices"]
 
     # helpers for tests
     def set(self, sid, **fields):
@@ -132,7 +146,7 @@ def test_checkout_creates_subscription_with_org_notes(org_user, billing_env):
     sent = billing_env.created[0]
     assert sent["plan_id"] == PLAN_PRO
     assert sent["total_count"] == billing.DEFAULT_TOTAL_COUNT
-    assert sent["notes"] == {"org_id": str(org_user.org_id), "plan_key": "pro"}
+    assert sent["notes"] == {"org_id": str(org_user.org_id), "plan_key": "pro", "env": "development"}
     s = billing.summary(org_user.org_id)
     assert s.subscription.status == "created"
     assert s.plan_key == "free"  # unpaid checkout grants nothing
@@ -239,7 +253,7 @@ def test_webhook_is_idempotent(org_user, billing_env):
 
 def test_webhook_creates_unknown_subscription_from_notes(org_user, billing_env):
     billing_env.subs["sub_EXT1"] = {"id": "sub_EXT1", "plan_id": PLAN_TEAM, "status": "active",
-                                    "notes": {"org_id": str(org_user.org_id), "plan_key": "team"}}
+                                    "notes": {"org_id": str(org_user.org_id), "plan_key": "team", "env": "development"}}
     body, sig = _signed(_event("sub_EXT1"))
     assert billing.handle_webhook(body, sig, "evt_2") == "processed"
     assert billing.effective_plan_for_org_id(org_user.org_id) == "team"
@@ -247,7 +261,7 @@ def test_webhook_creates_unknown_subscription_from_notes(org_user, billing_env):
 
 def test_webhook_ignores_subscription_for_unknown_org(org_user, billing_env):
     billing_env.subs["sub_EXT2"] = {"id": "sub_EXT2", "plan_id": PLAN_TEAM, "status": "active",
-                                    "notes": {"org_id": "99999"}}
+                                    "notes": {"org_id": "99999", "env": "development"}}
     body, sig = _signed(_event("sub_EXT2"))
     billing.handle_webhook(body, sig, "evt_3")
     assert billing.effective_plan_for_org_id(org_user.org_id) == "free"
