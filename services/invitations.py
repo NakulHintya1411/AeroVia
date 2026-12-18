@@ -35,6 +35,32 @@ def _can_invite(actor_role: str, role: str) -> bool:
     return False
 
 
+def seats(org_id: int) -> dict:
+    """Seat usage: members, pending invites and the plan's limit (None = unlimited)."""
+    from sqlalchemy import func
+
+    from config.plans import get_plan
+    from services import billing
+
+    now = utcnow()
+    with session_scope() as s:
+        org = s.get(Organization, org_id)
+        plan = get_plan(billing.effective_plan_key(s, org) if org else None)
+        members = s.scalar(select(func.count(Membership.id)).where(Membership.org_id == org_id)) or 0
+        pending = [i for i in s.scalars(select(Invitation).where(
+            Invitation.org_id == org_id, Invitation.accepted_at.is_(None), Invitation.revoked_at.is_(None)))
+            if accounts._as_utc(i.expires_at) > now]
+    return {"members": members, "pending": len(pending), "limit": plan.max_members, "plan": plan.label}
+
+
+def _seat_error(info: dict, joining: bool) -> AccountError:
+    if joining:
+        return AccountError("This organisation has no free seats right now. Ask its owner to upgrade "
+                            "or remove someone, then use your invite again.")
+    return AccountError(f"Your {info['plan']} plan includes {info['limit']} seat(s), and they're all used or "
+                        "reserved by pending invites. Revoke an invite, remove someone, or upgrade to add people.")
+
+
 def create(org_id: int, actor_user_id: int, actor_role: str, role: str = "member",
            email: Optional[str] = None) -> str:
     """Create an invite and return its token (shown to the inviter once)."""
@@ -43,6 +69,9 @@ def create(org_id: int, actor_user_id: int, actor_role: str, role: str = "member
     if not _can_invite(actor_role, role):
         raise AccountError("You don't have permission to send that invite.")
     email = accounts.validate_email(email) if (email or "").strip() else None
+    info = seats(org_id)
+    if info["limit"] is not None and info["members"] + info["pending"] >= info["limit"]:
+        raise _seat_error(info, joining=False)
     token = secrets.token_urlsafe(24)
     with session_scope() as s:
         if email and s.scalar(select(User.id).where(User.email == email)) is not None:
@@ -100,6 +129,17 @@ def accept(token: str, email: str, name: str, password: str) -> SessionUser:
     if len(name) > 120:
         raise AccountError("Name must be 120 characters or fewer.")
     accounts.validate_password(password)
+
+    with session_scope() as s:
+        inv = _valid(s, token)
+        if inv is None:
+            raise AccountError("This invite link is invalid, expired or already used.")
+        org_id = inv.org_id
+    info = seats(org_id)
+    # This invite already reserved a seat when created; only refuse if members alone fill the plan
+    # (e.g. the plan dropped after the invite was sent).
+    if info["limit"] is not None and info["members"] >= info["limit"]:
+        raise _seat_error(info, joining=True)
 
     with session_scope() as s:
         inv = _valid(s, token)

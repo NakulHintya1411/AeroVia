@@ -10,11 +10,22 @@ from services import accounts, invitations, sessions
 from services.accounts import AccountError
 
 
+@pytest.fixture(autouse=True)
+def _unlimited_seats(request):
+    """These tests are about invites/permissions, not seat counts (see test_sprint5.py)."""
+    if "org_user" in request.fixturenames:
+        from db.models import Organization
+        org_user = request.getfixturevalue("org_user")
+        with session_scope() as s:
+            s.get(Organization, org_user.org_id).plan = "team"
+
+
 # ── Sessions ──────────────────────────────────────────────────────────────────
 
 def test_session_round_trip_and_revoke(org_user):
     token = sessions.create(org_user.user_id, org_user.org_id)
-    assert sessions.resolve(token) == org_user
+    u = sessions.resolve(token)
+    assert (u.user_id, u.org_id, u.email) == (org_user.user_id, org_user.org_id, org_user.email)
     sessions.revoke(token)
     assert sessions.resolve(token) is None
 

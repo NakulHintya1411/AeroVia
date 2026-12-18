@@ -70,6 +70,8 @@ All settings are environment variables (or `.env` locally). See `.env.example`.
 | `CLAUDE_EFFORT` | Effort level: `low` / `medium` / `high` | `medium` |
 | `AEROVIA_ALLOW_SIGNUP` | Let anyone create an account. The first account is always allowed | `true` |
 | `AEROVIA_ENV` | `development` / `staging` / `production`. Also tags Razorpay subscriptions with their environment | `development` |
+| `RESEND_API_KEY` | Resend API key for password-reset and confirmation emails. Empty in development = printed to the log | empty |
+| `EMAIL_FROM` | Sender, e.g. `AeroVia <no-reply@mail.aerovia.in>` on your verified domain | Resend test sender |
 | `AEROVIA_PUBLIC_URL` | Public address used in invite links. Optional; otherwise taken from the request | empty |
 | `AEROVIA_TRIAL_DAYS` | Days of free Pro trial for new organisations (0 = none) | `14` |
 | `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` | Razorpay API keys (test mode outside production). Empty = billing off | empty |
@@ -91,6 +93,12 @@ All settings are environment variables (or `.env` locally). See `.env.example`.
   Comparison start from them.
 - **Your data:** owners and admins can export everything as JSON (no passwords or tokens). The owner can delete the
   organisation; any live subscription is cancelled at Razorpay first, and nothing is deleted if that fails.
+- **Password reset and email confirmation:** “Forgot your password?” emails a single-use link valid for 60 minutes;
+  resetting signs out every device. New accounts get a confirmation email; Settings shows the status, can resend it,
+  and lets you change your password. Links are stored only as hashes and limited to 3 an hour, and asking for a reset
+  never reveals whether an email has an account.
+- **Seats:** Free 1, Pro 5, Team unlimited (`config/plans.py`). Pending invites reserve a seat. If a plan shrinks,
+  nobody is removed, but no one new can join until there's room.
 - **Getting started:** new organisations see a four-step checklist on Portfolio Overview until it's done or dismissed.
 - Plans live in `config/plans.py` (Free / Pro / Team). They set the scenario limit and monthly AI Analyst messages.
 - New organisations get a free Pro trial (`AEROVIA_TRIAL_DAYS`, default 14 days, no card needed), then drop to Free unless they subscribe.
@@ -101,8 +109,11 @@ Owners and admins subscribe on the **Billing** page. AeroVia creates a Razorpay 
 Razorpay's hosted payment page; card/UPI details never touch AeroVia. An organisation's plan is the best of its
 base plan, an active trial, and any subscription in `authenticated`, `active` or `pending` (renewal retrying).
 Cancelling takes effect at the end of the paid period. Razorpay doesn't allow changing the plan of an existing
-subscription paid by Indian card, UPI or e-mandate, so changing plan means cancelling at period end and subscribing
-again. The Billing page also lists the organisation's Razorpay invoices.
+subscription paid by Indian card, UPI or e-mandate, so **switching plan** creates a new subscription that starts when
+the current period ends: the customer authorises it now (Razorpay takes a ₹5 authorisation, refunded automatically),
+AeroVia then ends the old subscription at its cycle end, and the new plan applies from that date. A switch that hasn't
+been authorised can be discarded (Razorpay expires it at its start date anyway); a confirmed one can't be undone. The
+Billing page also lists the organisation's Razorpay invoices.
 
 Several environments can share one Razorpay account. Each subscription is tagged with `AEROVIA_ENV`, and an
 environment only adopts subscriptions carrying its own tag, so a local test can never attach itself to a staging or

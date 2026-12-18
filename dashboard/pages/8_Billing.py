@@ -26,8 +26,7 @@ with st.sidebar:
 page_header("Account", "Billing", "Your plan, free trial and subscription.")
 
 
-def _date(dt):
-    return dt.strftime("%d %b %Y") if dt else "—"
+from dashboard.utils.dates import fmt_date as _date  # dates in IST, as customers see them
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -123,12 +122,29 @@ if sub is not None:
     elif sub.status == "created" and sub.checkout_url:
         st.info(f"You started subscribing to {get_plan(sub.plan_key).label} but haven't completed payment.")
         st.link_button("Complete payment on Razorpay →", sub.checkout_url)
-    if has_paid_access and sub.cancel_at_period_end:
+    sw = summary.switch
+    if has_paid_access and sw is not None and sw.status == "authenticated":
+        st.info(f"Switching from {get_plan(sub.plan_key).label} to {get_plan(sw.plan_key).label} on "
+                f"{_date(sw.starts_at)}, when your current billing period ends. {get_plan(sw.plan_key).label} "
+                f"is charged from then. This switch is confirmed and can't be undone.")
+    elif has_paid_access and sub.cancel_at_period_end:
         trial_outlasts = bool(summary.trial_ends_at and sub.current_period_end
                               and summary.trial_ends_at > sub.current_period_end)
         st.info(f"Your {get_plan(sub.plan_key).label} plan is cancelled and ends on "
                 f"{_date(sub.current_period_end)}. After that you'll move to "
                 f"{'your free trial until ' + _date(summary.trial_ends_at) if trial_outlasts else 'the Free plan'}.")
+    if has_paid_access and sw is not None and sw.status == "created" and can_manage:
+        st.info(f"You started switching to {get_plan(sw.plan_key).label}. Authorise it on Razorpay before "
+                f"{_date(sw.starts_at)} to confirm (a ₹5 check, refunded automatically). Until then nothing changes.")
+        a1, a2, _ = st.columns([2, 1.2, 3])
+        if sw.checkout_url:
+            a1.link_button("Authorise on Razorpay →", sw.checkout_url, use_container_width=True)
+        if a2.button("Discard switch", use_container_width=True):
+            try:
+                billing.discard_switch(user.org_id)
+                st.rerun()
+            except billing.BillingError as e:
+                st.error(str(e))
 
 # ── Plans ─────────────────────────────────────────────────────────────────────
 section("Plans")
@@ -159,10 +175,35 @@ for col, key in zip(cols, ["free", "pro", "team"]):
                 st.link_button("Continue to secure payment →", chk[1], use_container_width=True)
                 st.caption("Opens Razorpay in a new tab. Come back here after paying.")
 
-if has_paid_access and can_manage and summary.billing_configured:
-    st.caption(f"Want a different plan? Cancel {get_plan(sub.plan_key).label} below. You keep it until "
-               f"{_date(sub.current_period_end)}, then you can subscribe to the new plan. Razorpay doesn't "
-               "allow changing the plan on an existing subscription paid by Indian card, UPI or e-mandate.")
+        switchable = (purchasable and summary.billing_configured and can_manage and has_paid_access
+                      and sub.status == "active" and key != sub.plan_key and not sub.cancel_at_period_end
+                      and not (summary.switch and summary.switch.status == "authenticated"))
+        if switchable:
+            if st.session_state.get("confirm_switch") != key:
+                if st.button(f"Switch to {p.label}", key=f"switch_{key}", use_container_width=True):
+                    st.session_state["confirm_switch"] = key
+                    st.rerun()
+            else:
+                st.caption(f"Your {get_plan(sub.plan_key).label} plan continues until "
+                           f"{_date(sub.current_period_end)}. {p.label} starts then at {_price_text(key)}. "
+                           "Razorpay takes a ₹5 authorisation now, refunded automatically.")
+                y, n = st.columns(2)
+                if y.button("Continue", key=f"switch_yes_{key}", use_container_width=True):
+                    try:
+                        with st.spinner("Preparing your switch…"):
+                            url = billing.switch_plan(user.org_id, user.user_id, key)
+                        st.session_state.pop("confirm_switch", None)
+                        st.session_state["switch_link"] = (key, url)
+                        st.rerun()
+                    except billing.BillingError as e:
+                        st.error(str(e))
+                if n.button("Cancel", key=f"switch_no_{key}", use_container_width=True):
+                    st.session_state.pop("confirm_switch", None)
+                    st.rerun()
+            link = st.session_state.get("switch_link")
+            if link and link[0] == key:
+                st.link_button("Authorise on Razorpay →", link[1], use_container_width=True)
+                st.caption("Opens Razorpay in a new tab. Come back here afterwards.")
 
 if not can_manage:
     st.caption("Only your organisation's owner or admins can change billing.")

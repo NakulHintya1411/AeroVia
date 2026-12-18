@@ -32,6 +32,11 @@ def db(tmp_path, monkeypatch):
     monkeypatch.setenv("AEROVIA_TRIAL_DAYS", "0")
     monkeypatch.setenv("AEROVIA_ENV", "development")
     monkeypatch.delenv("AEROVIA_PUBLIC_URL", raising=False)
+    # Never send real email from tests: no key means the console backend in development.
+    monkeypatch.setenv("RESEND_API_KEY", "")
+    monkeypatch.delenv("EMAIL_FROM", raising=False)
+    from services import email as _email
+    _email.console_outbox.clear()
     # Never use real Razorpay credentials from .env; billing tests set fakes.
     for var in ("RAZORPAY_KEY_ID", "RAZORPAY_KEY_SECRET", "RAZORPAY_WEBHOOK_SECRET",
                 "RAZORPAY_PLAN_PRO", "RAZORPAY_PLAN_TEAM"):

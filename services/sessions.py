@@ -64,10 +64,12 @@ def revoke(token: Optional[str]) -> None:
                   .values(revoked_at=utcnow()))
 
 
-def revoke_all(user_id: int, org_id: Optional[int] = None) -> None:
-    """Sign a user out everywhere (optionally only for one organisation)."""
+def revoke_all(user_id: int, org_id: Optional[int] = None, except_token: Optional[str] = None) -> None:
+    """Sign a user out everywhere (optionally only for one organisation, or keeping one session)."""
     with session_scope() as s:
         q = update(UserSession).where(UserSession.user_id == user_id, UserSession.revoked_at.is_(None))
         if org_id is not None:
             q = q.where(UserSession.org_id == org_id)
+        if except_token:
+            q = q.where(UserSession.token_hash != _hash(except_token))
         s.execute(q.values(revoked_at=utcnow()))

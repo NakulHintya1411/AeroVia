@@ -147,15 +147,24 @@ def trial_active(org: Organization, now: Optional[datetime] = None) -> bool:
     return bool(ends and ends > (now or utcnow()))
 
 
+def _started(sub: Subscription, now: Optional[datetime] = None) -> bool:
+    """A plan-switch subscription grants nothing until its start date."""
+    starts = _as_utc(sub.starts_at)
+    return starts is None or starts <= (now or utcnow())
+
+
+def _grants_access(sub: Subscription, now: Optional[datetime] = None) -> bool:
+    return sub.status in ACCESS_STATUSES and _started(sub, now)
+
+
 def effective_plan_key(session: Session, org: Organization, now: Optional[datetime] = None) -> str:
     keys = [org.plan if org.plan in PLANS else "free"]
     if trial_active(org, now):
         keys.append(TRIAL_PLAN)
-    keys += list(session.scalars(
-        select(Subscription.plan_key).where(
-            Subscription.org_id == org.id, Subscription.status.in_(ACCESS_STATUSES)
-        )
-    ))
+    subs = session.scalars(
+        select(Subscription).where(Subscription.org_id == org.id, Subscription.status.in_(ACCESS_STATUSES))
+    )
+    keys += [x.plan_key for x in subs if _started(x, now)]
     return max(keys, key=lambda k: PLAN_RANK.get(k, 0))
 
 
@@ -185,6 +194,15 @@ class SubscriptionInfo:
 
 
 @dataclass(frozen=True)
+class SwitchInfo:
+    """A pending plan switch: a new subscription that starts when the current one ends."""
+    plan_key: str
+    status: str  # created (customer hasn't authorised yet) | authenticated (confirmed)
+    starts_at: Optional[datetime]
+    checkout_url: Optional[str]
+
+
+@dataclass(frozen=True)
 class BillingSummary:
     plan_key: str
     base_plan: str
@@ -192,6 +210,7 @@ class BillingSummary:
     trial_active: bool
     subscription: Optional[SubscriptionInfo]  # the one granting access, else the latest live one
     billing_configured: bool
+    switch: Optional[SwitchInfo] = None
 
     @property
     def trial_days_left(self) -> int:
@@ -208,13 +227,20 @@ def summary(org_id: int) -> BillingSummary:
         subs = list(s.scalars(
             select(Subscription).where(Subscription.org_id == org_id).order_by(Subscription.id.desc())
         ))
-        current = next((x for x in subs if x.status in ACCESS_STATUSES), None) \
-            or next((x for x in subs if x.status in LIVE_STATUSES), None)
+        current = next((x for x in subs if _grants_access(x)), None) \
+            or next((x for x in subs if x.status in LIVE_STATUSES and x.replaces_subscription_id is None), None)
         info = None
         if current is not None:
             info = SubscriptionInfo(current.provider_subscription_id, current.plan_key, current.status,
                                     _as_utc(current.current_period_end), current.cancel_at_period_end,
                                     current.checkout_url)
+        switch = None
+        if current is not None:
+            pending = next((x for x in subs if x.replaces_subscription_id == current.provider_subscription_id
+                            and x.status in ("created", "authenticated") and not _started(x)), None)
+            if pending is not None:
+                switch = SwitchInfo(pending.plan_key, pending.status, _as_utc(pending.starts_at),
+                                    pending.checkout_url)
         return BillingSummary(
             plan_key=effective_plan_key(s, org),
             base_plan=org.plan,
@@ -222,6 +248,7 @@ def summary(org_id: int) -> BillingSummary:
             trial_active=trial_active(org),
             subscription=info,
             billing_configured=get_settings().billing_configured,
+            switch=switch,
         )
 
 
@@ -314,6 +341,7 @@ def sync_org(org_id: int, gateway: Optional[Gateway] = None) -> None:
     gw = gateway or default_gateway()
     for sid in ids:
         sync_subscription(sid, gw)
+    finalise_switches(org_id, gw)
 
 
 # ── Customer actions ──────────────────────────────────────────────────────────
@@ -340,9 +368,10 @@ def start_checkout(org_id: int, user_id: Optional[int], plan_key: str,
                 "To change plans, cancel at the end of the period, then subscribe to the new plan."
             )
 
-    # Reuse an unpaid checkout for the same plan instead of creating duplicates.
+    # Reuse an unpaid checkout for the same plan instead of creating duplicates
+    # (never a plan-switch subscription, which starts in the future).
     for sub in existing:
-        if sub.status == "created" and sub.provider_plan_id == plan_id:
+        if sub.status == "created" and sub.provider_plan_id == plan_id and sub.replaces_subscription_id is None:
             status = sync_subscription(sub.provider_subscription_id, gw)
             if status == "created" and sub.checkout_url:
                 return sub.checkout_url
@@ -367,24 +396,133 @@ def start_checkout(org_id: int, user_id: Optional[int], plan_key: str,
     return url
 
 
-def cancel(org_id: int, gateway: Optional[Gateway] = None) -> datetime | None:
-    """Cancel the org's paid subscription at the end of the current billing period."""
-    with session_scope() as s:
-        sub = s.scalar(
-            select(Subscription).where(Subscription.org_id == org_id,
-                                       Subscription.status.in_(ACCESS_STATUSES))
-            .order_by(Subscription.id.desc())
-        )
-        if sub is None:
-            raise BillingError("There's no active subscription to cancel.")
-        sid = sub.provider_subscription_id
-    entity = (gateway or default_gateway()).cancel_subscription(sid, at_cycle_end=True)
+def _current_subscription(s, org_id: int) -> Optional[Subscription]:
+    """The subscription the org is on right now (not a future plan switch)."""
+    subs = s.scalars(select(Subscription).where(
+        Subscription.org_id == org_id, Subscription.status.in_(ACCESS_STATUSES)
+    ).order_by(Subscription.id.desc()))
+    return next((x for x in subs if _started(x)), None)
+
+
+def _cancel_at_cycle_end(sid: str, gw: Gateway) -> Optional[datetime]:
+    entity = gw.cancel_subscription(sid, at_cycle_end=True)
     with session_scope() as s:
         sub = _apply_entity(s, entity) if entity.get("id") == sid else None
         if sub is None:
             sub = s.scalar(select(Subscription).where(Subscription.provider_subscription_id == sid))
         sub.cancel_at_period_end = sub.status not in ("cancelled", "completed", "expired")
         return _as_utc(sub.current_period_end)
+
+
+def cancel(org_id: int, gateway: Optional[Gateway] = None) -> datetime | None:
+    """Cancel the org's paid subscription at the end of the current billing period.
+
+    An unconfirmed plan switch for it is discarded too.
+    """
+    with session_scope() as s:
+        sub = _current_subscription(s, org_id)
+        if sub is None:
+            raise BillingError("There's no active subscription to cancel.")
+        sid = sub.provider_subscription_id
+        if any(x.status == "authenticated" for x in _switches_for(s, sid)):
+            raise BillingError("A plan switch is already confirmed, so this plan already ends at the end "
+                               "of the period.")
+    ends = _cancel_at_cycle_end(sid, gateway or default_gateway())
+    with session_scope() as s:
+        for x in _switches_for(s, sid):
+            if x.status == "created":
+                x.status = "discarded"
+    return ends
+
+
+# ── Plan switch at period end ─────────────────────────────────────────────────
+# Razorpay can't change the plan of a subscription paid by Indian card, UPI or
+# e-mandate. Instead the customer authorises a NEW subscription that starts when
+# the current period ends (Razorpay takes a refundable ₹5 authorisation). Once it
+# is authorised, the old subscription is cancelled at the end of its cycle, so
+# one ends exactly when the other starts. The new one grants nothing until then.
+
+def _switches_for(s, sid: str) -> list[Subscription]:
+    return list(s.scalars(select(Subscription).where(Subscription.replaces_subscription_id == sid)))
+
+
+def switch_plan(org_id: int, user_id: Optional[int], new_plan_key: str,
+                gateway: Optional[Gateway] = None) -> str:
+    """Create the subscription for the new plan; returns the link where the customer authorises it."""
+    settings = get_settings()
+    plan_id = settings.razorpay_plan_ids.get(new_plan_key)
+    if new_plan_key not in PAID_PLANS or not plan_id:
+        raise BillingError("That plan isn't available.")
+    with session_scope() as s:
+        cur = _current_subscription(s, org_id)
+        if cur is None or cur.status != "active":
+            raise BillingError("Plan changes need an active subscription.")
+        if cur.plan_key == new_plan_key:
+            raise BillingError(f"You're already on {get_plan(new_plan_key).label}.")
+        if cur.cancel_at_period_end:
+            raise BillingError("This subscription is already set to end. Subscribe to the new plan once it ends.")
+        ends = _as_utc(cur.current_period_end)
+        if ends is None or ends - utcnow() < timedelta(hours=1):
+            raise BillingError("Your billing period ends too soon to schedule a switch. Try again after renewal.")
+        for x in _switches_for(s, cur.provider_subscription_id):
+            if x.status == "authenticated":
+                raise BillingError(f"A switch to {get_plan(x.plan_key).label} is already confirmed.")
+            if x.status == "created" and x.plan_key == new_plan_key and x.checkout_url:
+                return x.checkout_url  # reuse the unfinished one
+            if x.status == "created":
+                x.status = "discarded"  # switching to a different plan instead
+        cur_sid = cur.provider_subscription_id
+
+    entity = (gateway or default_gateway()).create_subscription({
+        "plan_id": plan_id,
+        "total_count": DEFAULT_TOTAL_COUNT,
+        "quantity": 1,
+        "customer_notify": True,
+        "start_at": int(ends.timestamp()),
+        "notes": {"org_id": str(org_id), "plan_key": new_plan_key, "env": settings.environment,
+                  "replaces": cur_sid},
+    })
+    with session_scope() as s:
+        sub = _apply_entity(s, entity)
+        if sub is None:
+            raise BillingError("The payment provider returned an unexpected response.")
+        sub.starts_at = ends
+        sub.replaces_subscription_id = cur_sid
+        sub.created_by = user_id
+        url = sub.checkout_url
+    if not url:
+        raise BillingError("The payment provider didn't return an authorisation link.")
+    return url
+
+
+def discard_switch(org_id: int) -> None:
+    """Forget a switch the customer hasn't authorised (Razorpay expires it at its start date)."""
+    with session_scope() as s:
+        cur = _current_subscription(s, org_id)
+        pending = _switches_for(s, cur.provider_subscription_id) if cur else []
+        if any(x.status == "authenticated" for x in pending):
+            raise BillingError("This switch is already confirmed and can't be undone.")
+        for x in pending:
+            if x.status == "created":
+                x.status = "discarded"
+
+
+def finalise_switches(org_id: int, gateway: Optional[Gateway] = None) -> int:
+    """Once a switch is authorised, end the old subscription at its cycle end. Returns how many."""
+    with session_scope() as s:
+        todo = []
+        for new in s.scalars(select(Subscription).where(
+                Subscription.org_id == org_id, Subscription.replaces_subscription_id.is_not(None),
+                Subscription.status.in_(("authenticated", "active")))):
+            old = s.scalar(select(Subscription).where(
+                Subscription.provider_subscription_id == new.replaces_subscription_id))
+            if old is not None and old.status in ("active", "authenticated") and not old.cancel_at_period_end:
+                todo.append(old.provider_subscription_id)
+    if todo:
+        gw = gateway or default_gateway()
+        for sid in todo:
+            _cancel_at_cycle_end(sid, gw)
+    return len(todo)
 
 
 def invoices(org_id: int, gateway: Optional[Gateway] = None, limit_subscriptions: int = 5) -> list[dict]:
@@ -484,8 +622,17 @@ def handle_webhook(raw_body: bytes, signature: Optional[str], event_id: Optional
         with session_scope() as s:
             s.add(WebhookEvent(provider="razorpay", event_id=dedupe_id[:100], event_type=event_type[:60]))
             s.flush()
-            _apply_entity(s, current)
+            sub = _apply_entity(s, current)
+            org_id = sub.org_id if sub is not None else None
     except IntegrityError:
         # A concurrent delivery of the same event got there first.
         return "duplicate"
+
+    # If this event confirmed a plan switch, end the old subscription at its cycle end.
+    # Best effort: the event is already recorded, and the Billing page retries this on load.
+    if org_id is not None:
+        try:
+            finalise_switches(org_id, gw)
+        except BillingError:
+            log.exception("Couldn't finalise a plan switch for org %s; will retry on next sync", org_id)
     return "processed"
