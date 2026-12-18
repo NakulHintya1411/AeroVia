@@ -14,8 +14,10 @@ from typing import Optional
 import streamlit as st
 import streamlit.components.v1 as components
 
+from dashboard.utils.urls import base_url
 from db import init_db
-from services import accounts, invitations, sessions
+from services import accounts, invitations, passwords, sessions
+from services import email as email_service
 from services.accounts import AccountError, SessionUser
 
 _SESSION_KEY = "auth_user"
@@ -138,6 +140,63 @@ def _sign_in_form() -> None:
         except AccountError as e:
             st.error(str(e))
 
+    if st.button("Forgot your password?", key="forgot_toggle", type="tertiary"):
+        st.session_state["show_forgot"] = not st.session_state.get("show_forgot", False)
+    if st.session_state.get("show_forgot"):
+        _forgot_form()
+
+
+def _forgot_form() -> None:
+    with st.form("forgot", clear_on_submit=True):
+        st.markdown("<div style='font-size:13px;color:#3d4f6b;margin-bottom:6px'>Enter your account email and "
+                    "we'll send you a link to set a new password.</div>", unsafe_allow_html=True)
+        addr = st.text_input("Account email", placeholder="you@company.com", key="forgot_email")
+        sent = st.form_submit_button("Email me a reset link", use_container_width=True)
+    if sent:
+        try:
+            passwords.request_reset(addr, base_url())
+            st.success("If that email has an AeroVia account, a reset link is on its way. "
+                       f"It works for {passwords.RESET_MINUTES} minutes.")
+        except email_service.EmailNotConfigured:
+            st.error("Password reset by email isn't available on this server yet. "
+                     "Ask your organisation's owner to remove and re-invite you.")
+        except email_service.EmailError as e:
+            st.error(str(e))
+
+
+def _reset_form(token: str, account_email: str) -> None:
+    with st.form("reset", clear_on_submit=False):
+        st.markdown("<div style='font-size:18px;font-weight:700;color:#0f1724;margin-bottom:2px'>Set a new "
+                    f"password</div><div style='font-size:13px;color:#7a8ba8;margin-bottom:12px'>For "
+                    f"{_esc(account_email)}. You'll be signed out everywhere else.</div>", unsafe_allow_html=True)
+        pw = st.text_input("New password", type="password",
+                           help=f"At least {accounts.MIN_PASSWORD_LENGTH} characters", key="reset_pass")
+        confirm = st.text_input("Confirm new password", type="password", key="reset_pass2")
+        submitted = st.form_submit_button("Save new password →", use_container_width=True)
+    if submitted:
+        if pw != confirm:
+            st.error("Passwords don't match.")
+            return
+        try:
+            passwords.reset_password(token, pw)
+            st.query_params.clear()
+            st.session_state["flash"] = "Password changed. Sign in with your new password."
+            st.rerun()
+        except AccountError as e:
+            st.error(str(e))
+
+
+def _send_verification(user: SessionUser) -> None:
+    """Best effort: a failed email shouldn't block sign-up."""
+    from config.settings import get_settings
+
+    if not get_settings().email_configured:
+        return
+    try:
+        passwords.send_verification(user.user_id, base_url())
+    except email_service.EmailError:
+        pass
+
 
 def _join_form(token: str, invite: dict) -> None:
     org = _esc(invite["org_name"])
@@ -160,6 +219,7 @@ def _join_form(token: str, invite: dict) -> None:
         try:
             user = invitations.accept(token, invite.get("email") or email, name, password)
             _sign_in(user)
+            _send_verification(user)
             st.query_params.clear()
             st.rerun()
         except AccountError as e:
@@ -187,7 +247,9 @@ def _sign_up_form() -> None:
             st.error("Passwords don't match.")
             return
         try:
-            _sign_in(accounts.register(email, name, password, org))
+            user = accounts.register(email, name, password, org)
+            _sign_in(user)
+            _send_verification(user)
             st.session_state["just_registered"] = True
             st.rerun()
         except AccountError as e:
@@ -208,12 +270,23 @@ def login_page() -> None:
             <div style="font-size:13px;color:#7a8ba8">Route Profitability Simulator</div>
         </div>""", unsafe_allow_html=True)
 
+        flash = st.session_state.pop("flash", None)
+        if flash:
+            st.success(flash)
+
+        reset_token = st.query_params.get("reset")
+        reset_email = passwords.reset_email_for(reset_token) if reset_token else None
+        if reset_token and reset_email is None:
+            st.error("This reset link is invalid, expired or already used. Request a new one below.")
+
         invite_token = st.query_params.get("invite")
         invite = invitations.lookup(invite_token) if invite_token else None
         if invite_token and invite is None:
             st.error("This invite link is invalid, expired or already used. Ask for a new one.")
 
-        if invite is not None:
+        if reset_email is not None:
+            _reset_form(reset_token, reset_email)
+        elif invite is not None:
             _join_form(invite_token, invite)
             st.caption("Already have an account? Remove “?invite=…” from the address to sign in.")
         elif accounts.user_count() == 0:
@@ -239,6 +312,16 @@ def require_auth() -> SessionUser:
     _ensure_database()
     if st.session_state.pop("clear_cookie", False):
         _emit_cookie(None)
+
+    # Email verification links work whether or not the person is signed in.
+    verify_token = st.query_params.get("verify")
+    if verify_token:
+        confirmed = passwords.verify(verify_token)
+        del st.query_params["verify"]
+        st.session_state["flash"] = (f"Thanks, {confirmed} is confirmed." if confirmed else
+                                     "That confirmation link is invalid, expired or already used.")
+    if st.session_state.get("flash") and current_user() is not None:
+        st.toast(st.session_state.pop("flash"))
 
     user = current_user()
     if user is not None:

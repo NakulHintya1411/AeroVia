@@ -65,6 +65,13 @@ class Settings:
     razorpay_plan_team: str = ""
     trial_days: int = 14
     public_url: str = ""  # e.g. https://app.aerovia.in — used to build invite links
+    # Email (Resend). Without a key, development prints emails to the log instead.
+    resend_api_key: str = ""
+    email_from: str = "AeroVia <onboarding@resend.dev>"
+
+    @property
+    def email_configured(self) -> bool:
+        return bool(self.resend_api_key) or self.environment == "development"
 
     @property
     def ai_configured(self) -> bool:
@@ -100,4 +107,6 @@ def get_settings() -> Settings:
         razorpay_plan_team=os.environ.get("RAZORPAY_PLAN_TEAM", "").strip(),
         trial_days=max(0, _int("AEROVIA_TRIAL_DAYS", 14)),
         public_url=os.environ.get("AEROVIA_PUBLIC_URL", "").strip().rstrip("/"),
+        resend_api_key=os.environ.get("RESEND_API_KEY", "").strip(),
+        email_from=os.environ.get("EMAIL_FROM", "").strip() or "AeroVia <onboarding@resend.dev>",
     )

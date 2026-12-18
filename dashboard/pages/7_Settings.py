@@ -59,30 +59,60 @@ with a3:
 
 st.markdown("<br>", unsafe_allow_html=True)
 st.page_link("pages/8_Billing.py", label="Manage plan & billing →")
+
+from dashboard.utils.dates import fmt_date
+from dashboard.utils.urls import base_url as _base_url
+from services import email as email_service
+from services import invitations, passwords
+from services.accounts import AccountError
+
+# Email confirmation
+if passwords.is_verified(user.user_id):
+    st.caption(f"✓ {esc(user.email)} is confirmed.")
+else:
+    v1, v2 = st.columns([4, 1.6])
+    v1.markdown(f"<span style='color:var(--text-3)'>Your email {esc(user.email)} isn't confirmed yet.</span>",
+                unsafe_allow_html=True)
+    if v2.button("Send confirmation email", key="resend_verify", use_container_width=True):
+        try:
+            sent = passwords.send_verification(user.user_id, _base_url())
+            st.success("Sent. Check your inbox for the confirmation link." if sent else
+                       "A link was sent recently. Please check your inbox, or try again in an hour.")
+        except email_service.EmailNotConfigured:
+            st.error("Email isn't set up on this server yet.")
+        except email_service.EmailError as e:
+            st.error(str(e))
+
+with st.expander("Change password", expanded=False):
+    with st.form("change_pw", clear_on_submit=True):
+        cur = st.text_input("Current password", type="password")
+        new = st.text_input("New password", type="password",
+                            help=f"At least {accounts.MIN_PASSWORD_LENGTH} characters")
+        new2 = st.text_input("Confirm new password", type="password")
+        change = st.form_submit_button("Change password")
+    if change:
+        if new != new2:
+            st.error("New passwords don't match.")
+        else:
+            try:
+                passwords.change_password(user.user_id, cur, new, keep_token=st.session_state.get("session_token"))
+                st.success("Password changed. Other devices have been signed out.")
+            except AccountError as e:
+                st.error(str(e))
+
 if st.button("Sign Out of AeroVia", key="settings_logout"):
     logout()
 
 # ── Members ───────────────────────────────────────────────────────────────────
-from services import invitations
-from services.accounts import AccountError
-
 is_admin = user.role in ("owner", "admin")
 
-
-def _base_url() -> str:
-    configured = get_settings().public_url
-    if configured:
-        return configured
-    try:
-        h = st.context.headers
-        host = h.get("X-Forwarded-Host") or h.get("Host") or "localhost:8501"
-        proto = h.get("X-Forwarded-Proto") or ("http" if host.startswith(("localhost", "127.")) else "https")
-        return f"{proto}://{host}"
-    except Exception:
-        return "http://localhost:8501"
-
-
 section("Members")
+_seat = invitations.seats(user.org_id)
+if _seat["limit"] is None:
+    st.caption(f"{_seat['members']} member(s) · unlimited seats on {_seat['plan']}")
+else:
+    st.caption(f"{_seat['members']} of {_seat['limit']} seat(s) used on {_seat['plan']}"
+               + (f" · {_seat['pending']} reserved by pending invites" if _seat["pending"] else ""))
 members = accounts.list_members(user.org_id)
 for m in members:
     mc1, mc2, mc3, mc4 = st.columns([3, 4, 2, 1.4])
@@ -134,7 +164,7 @@ if is_admin:
         for inv in pending:
             pc1, pc2, pc3 = st.columns([5, 3, 1.4])
             pc1.markdown(esc(inv["email"] or "Anyone with the link"))
-            pc2.markdown(f"{inv['role'].title()} · expires {inv['expires_at'].strftime('%d %b')}")
+            pc2.markdown(f"{inv['role'].title()} · expires {fmt_date(inv['expires_at'], year=False)}")
             if pc3.button("Revoke", key=f"rv_{inv['id']}"):
                 invitations.revoke(user.org_id, inv["id"], user.role)
                 st.rerun()

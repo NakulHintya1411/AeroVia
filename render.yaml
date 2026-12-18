@@ -46,6 +46,13 @@ services:
         sync: false
       - key: RAZORPAY_PLAN_TEAM
         sync: false
+      # Email for password reset and confirmation (Resend). Render only asks for
+      # `sync: false` values when a Blueprint is first created; on an existing
+      # Blueprint, add these in the service's Environment page.
+      - key: RESEND_API_KEY
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
 
   - type: web
     name: aerovia-api-staging
